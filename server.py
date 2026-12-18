@@ -22,7 +22,13 @@ START_RATING = 1000
 GIST_FILE = "leaderboard.json"
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
 GIST_ID = os.environ.get("GIST_ID", "")
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")   # the admin password, so only you can start admin abuse
+EVENTS_FILE = "events.json"
 dirty = False
+
+# admin abuse: boosts every player gets while they're on. Times are when they run out
+events = {"money": 1, "money_until": 0, "free_packs_until": 0, "free_entry_until": 0, "abilities_until": 0,
+          "gift": None, "message": "", "message_until": 0}
 
 
 # ---------- saving the leaderboard to a gist ----------
@@ -46,6 +52,8 @@ def load_players():
         files = gist_request("GET")["files"]
         if GIST_FILE in files:
             players = json.loads(files[GIST_FILE]["content"] or "{}")
+        if EVENTS_FILE in files:
+            events.update(json.loads(files[EVENTS_FILE]["content"] or "{}"))
         print(f"Loaded {len(players)} players")
     except Exception as e:
         print("Couldn't load the leaderboard:", e)
@@ -55,7 +63,8 @@ def save_players():
     if not (TOKEN and GIST_ID):
         return
     try:
-        gist_request("PATCH", {"files": {GIST_FILE: {"content": json.dumps(players)}}})
+        gist_request("PATCH", {"files": {GIST_FILE: {"content": json.dumps(players)},
+                                         EVENTS_FILE: {"content": json.dumps(events)}}})
     except Exception as e:
         print("Couldn't save the leaderboard:", e)
 
@@ -103,10 +112,57 @@ def rate(winner, loser):
     return change
 
 
+def events_now():
+    """what's on right now, with how many seconds each thing has left"""
+    now = time.time()
+    left = lambda key: max(0, int(events[key] - now))
+    gift = events["gift"] if events["gift"] and events["gift"]["until"] > now else None
+    return {"t": "events",
+            "money": events["money"] if left("money_until") else 1, "money_left": left("money_until"),
+            "free_packs_left": left("free_packs_until"), "free_entry_left": left("free_entry_until"),
+            "abilities_left": left("abilities_until"),
+            "gift": {"id": gift["id"], "amount": gift["amount"]} if gift else None,
+            "message": events["message"] if left("message_until") else "", "message_left": left("message_until")}
+
+
+def admin_action(msg):
+    """you starting admin abuse from the game's admin panel"""
+    now = time.time()
+    minutes = max(1, min(60 * 24 * 7, int(msg.get("minutes", 60))))
+    action = msg.get("action")
+    if action == "money":
+        events["money"] = max(1, min(10, int(msg.get("times", 2))))
+        events["money_until"] = now + minutes * 60
+    elif action in ("free_packs", "free_entry", "abilities"):
+        events[action + "_until"] = now + minutes * 60
+    elif action == "gift":
+        events["gift"] = {"id": os.urandom(6).hex(), "amount": max(0, min(1000000, int(msg.get("amount", 1000)))),
+                          "until": now + 24 * 3600}   # people have a day to log on and get it
+    elif action == "message":
+        events["message"] = str(msg.get("text", ""))[:60]
+        events["message_until"] = now + minutes * 60
+    elif action == "stop":
+        events.update(money=1, money_until=0, free_packs_until=0, free_entry_until=0, abilities_until=0,
+                      gift=None, message="", message_until=0)
+
+
 async def lobby_message(ws, msg):
     """things you can ask the server without being in a room"""
     global dirty
     t = msg.get("t")
+    if t == "events":
+        await ws.send(json.dumps(events_now()))
+        return
+    if t == "admin":
+        if not ADMIN_KEY:
+            await ws.send(json.dumps({"t": "error", "text": "Set ADMIN_KEY on Render first"}))
+        elif msg.get("key") != ADMIN_KEY:
+            await ws.send(json.dumps({"t": "error", "text": "Wrong admin key"}))
+        else:
+            admin_action(msg)
+            dirty = True
+            await ws.send(json.dumps(events_now()))
+        return
     pid = str(msg.get("id", ""))[:40]
     if t == "score" and pid:
         p = player(pid, msg.get("name"))
